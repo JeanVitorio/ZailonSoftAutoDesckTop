@@ -1,6 +1,6 @@
 // ===================================================================
-// =================== ZailonSoft WhatsApp Bot v2.0 ==================
-// =================== Integrado com Supabase ====================
+// =================== ZailonSoft WhatsApp Bot v2.1 ==================
+// =================== Controlável e com Status IPC ==================
 // ===================================================================
 const qrcode = require('qrcode');
 const { Client, MessageMedia, LocalAuth } = require('whatsapp-web.js');
@@ -15,108 +15,93 @@ const SUPABASE_URL = process.env.SUPABASE_URL || "https://SEU_PROJETO.supabase.c
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || "SUA_CHAVE_ANON_PUBLICA";
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "SUA_CHAVE_DE_SERVICO_(SERVICE_ROLE)";
 // PREENCHA COM O USER_ID DO DONO DESTA INSTÂNCIA DO BOT
-// Você encontra isso no Supabase em: Authentication > Users > User UID
 const BOT_OWNER_USER_ID = process.env.BOT_OWNER_USER_ID || "SEU_USER_ID_DO_SUPABASE_AUTH";
 // ===================================================================
-// --- Inicialização do Supabase ---
+
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
-// --- Configuração de Pastas ---
+
 const documentsFolder = path.join(__dirname, 'documents');
 if (!fs.existsSync(documentsFolder)) {
     fs.mkdirSync(documentsFolder, { recursive: true });
 }
-// --- Variáveis de Estado do Bot ---
+
 let isBotReady = false;
 let storeData = {};
 let carData = { modelos: [] };
 let storeId = null;
+
 // --- Funções Utilitárias ---
-function getTimestamp() {
-    return new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-}
-function parseCurrency(text) {
-    if (!text) return 0;
-    const cleanValue = text.replace(/R\$\s?/, '').replace(/\./g, '').replace(',', '.');
-    return parseFloat(cleanValue) || 0;
-}
-function formatCurrency(value) {
-    if (value === null || value === undefined) return 'N/A';
-    return `R$ ${parseFloat(value).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-function extractNumber(text) {
-    if (!text) return null;
-    const match = text.match(/\d+/);
-    return match ? parseInt(match[0], 10) : null;
-}
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
+function getTimestamp() { return new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }); }
+function parseCurrency(text) { if (!text) return 0; const cleanValue = String(text).replace(/R\$\s?/, '').replace(/\./g, '').replace(',', '.'); return parseFloat(cleanValue) || 0; }
+function formatCurrency(value) { if (value === null || value === undefined) return 'N/A'; return `R$ ${parseFloat(value).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; }
+function extractNumber(text) { if (!text) return null; const match = text.match(/\d+/); return match ? parseInt(match[0], 10) : null; }
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 const VOLTAR_KEYWORD = '(Digite *"voltar"* a qualquer momento para retornar ao passo anterior)';
-// --- Funções de Carregamento de Dados do Supabase ---
-async function loadStoreDataFromSupabase() {
+
+// --- Funções de Carregamento de Dados ---
+async function loadStoreAndCarData() {
     console.log(`[${getTimestamp()}] Buscando dados do estabelecimento no Supabase...`);
     const { data, error } = await supabaseAdmin.from('stores').select('*').eq('user_id', BOT_OWNER_USER_ID).single();
     if (error || !data) { console.error(`❌ CRÍTICO: Não foi possível carregar dados da loja. Erro:`, error?.message); process.exit(1); }
     storeData = { loja: { nome: data.name, atendente: data.attendant_name }, vendedores: data.sellers || [] };
     storeId = data.id;
     console.log(`[${getTimestamp()}] ✅ Dados da loja "${data.name}" carregados.`);
-}
-async function loadCarDataFromSupabase() {
+
     if (!storeId) { console.error("❌ Não é possível carregar carros sem um ID de loja."); return; }
     console.log(`[${getTimestamp()}] Buscando catálogo de veículos...`);
-    const { data, error } = await supabaseAdmin.from('vehicles').select('*').eq('store_id', storeId);
-    if (error) { console.error("❌ Erro ao buscar veículos:", error.message); return; }
-    carData = { modelos: data.map(v => ({ nome: v.name, ano: v.year, preco: v.price, descricao: v.description, imagens: v.images || [] })) };
-    console.log(`[${getTimestamp()}] ✅ ${data.length} veículos carregados.`);
+    const { data: vehicles, error: carError } = await supabaseAdmin.from('vehicles').select('*').eq('store_id', storeId);
+    if (carError) { console.error("❌ Erro ao buscar veículos:", carError.message); return; }
+    carData = { modelos: vehicles.map(v => ({ nome: v.name, ano: v.year, preco: v.price, descricao: v.description, imagens: v.images || [] })) };
+    console.log(`[${getTimestamp()}] ✅ ${vehicles.length} veículos carregados.`);
 }
+
 // --- Configuração do Cliente WhatsApp ---
 const client = new Client({
-    authStrategy: new LocalAuth(),
+    authStrategy: new LocalAuth({ clientId: BOT_OWNER_USER_ID }), // Usa o User ID para sessões separadas
     puppeteer: {
         headless: true,
         args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
     },
 });
+
 // --- Eventos do Cliente WhatsApp ---
 client.on('qr', async (qr) => {
-    console.log(`[${getTimestamp()}] QR Code gerado. Escaneie para autenticar.`);
+    console.log(`[${getTimestamp()}] QR Code gerado.`);
     isBotReady = false;
     try {
-        const qrCodeBuffer = await qrcode.toBuffer(qr);
-        const fileName = `qrcodes/${BOT_OWNER_USER_ID}/${Date.now()}.png`;
-        const { error: uploadError } = await supabase.storage.from('bot-assets').upload(fileName, qrCodeBuffer, { contentType: 'image/png', upsert: true });
+        const qrCodeBuffer = await qrcode.toBuffer(qr, { scale: 4 });
+        const fileName = `${BOT_OWNER_USER_ID}_qrcode.png`;
+        const { error: uploadError } = await supabase.storage.from('qr-code').upload(fileName, qrCodeBuffer, { contentType: 'image/png', upsert: true });
         if (uploadError) throw uploadError;
-        const { data: publicUrlData } = supabase.storage.from('bot-assets').getPublicUrl(fileName);
-        const qrCodeUrl = publicUrlData.publicUrl;
-        const { error: dbError } = await supabaseAdmin.from('bot_sessions').upsert({ user_id: BOT_OWNER_USER_ID, qr_code_url: qrCodeUrl, is_ready: false }, { onConflict: 'user_id' });
-        if (dbError) throw dbError;
-        console.log(`[${getTimestamp()}] ✅ QR Code salvo no Supabase. URL: ${qrCodeUrl}`);
+
+        const { data: publicUrlData } = supabase.storage.from('qr-code').getPublicUrl(fileName);
+        // Adiciona um timestamp para evitar cache no navegador
+        const qrCodeUrl = `${publicUrlData.publicUrl}?t=${Date.now()}`;
+        
+        // Envia a URL do QR code para o processo pai (servidor)
+        process.send({ type: 'qr', url: qrCodeUrl });
+
     } catch (error) {
-        console.error(`[${getTimestamp()}] ❌ Erro ao gerar ou salvar o QR Code:`, error.message);
+        console.error(`[${getTimestamp()}] ❌ Erro ao salvar o QR Code:`, error.message);
     }
 });
-client.on('authenticated', () => {
-    console.log(`[${getTimestamp()}] ✅ Sessão autenticada! Aguardando o bot ficar pronto...`);
-});
-client.on('auth_failure', msg => {
-    console.error(`[${getTimestamp()}] ❌ FALHA DE AUTENTICAÇÃO:`, msg);
-});
+
 client.on('ready', async () => {
-    console.log(`[${getTimestamp()}] ✅ Atendente Virtual está online e pronto para receber mensagens!`);
+    console.log(`[${getTimestamp()}] ✅ Bot está online e pronto!`);
     isBotReady = true;
     const botNumber = client.info.wid.user;
-    await supabaseAdmin.from('bot_sessions').update({ is_ready: true, qr_code_url: null, bot_number: botNumber }).eq('user_id', BOT_OWNER_USER_ID);
-    try {
-        await client.sendMessage(client.info.wid._serialized, `✅ *Bot Conectado!*\n*Horário:* ${getTimestamp()}`);
-    } catch (e) { console.error("Erro ao enviar msg de confirmação:", e.message); }
+    // Envia o status de "pronto" para o processo pai
+    process.send({ type: 'ready', number: botNumber });
 });
-client.on('disconnected', async (reason) => {
+
+client.on('disconnected', (reason) => {
     console.log(`[${getTimestamp()}] ❌ Bot desconectado:`, reason);
     isBotReady = false;
-    await supabaseAdmin.from('bot_sessions').update({ is_ready: false }).eq('user_id', BOT_OWNER_USER_ID);
-    client.initialize().catch(err => console.error(`[${getTimestamp()}] Erro na reinicialização:`, err.message));
+    // Envia o status de "desconectado" para o processo pai
+    process.send({ type: 'disconnected' });
 });
+
 // =================================================================================
 // ========================== LÓGICA PRINCIPAL DO CHATBOT ==========================
 // =================================================================================
@@ -274,7 +259,7 @@ client.on('message', async (msg) => {
                 });
                 await client.sendMessage(chatId, `Certo. Agora, por favor, me envie *fotos* do seu veículo. (Frente, traseira, laterais e painel)\n\n${VOLTAR_KEYWORD}`);
                 break;
-              
+            
             case 'troca_pede_fotos':
                 if (msg.hasMedia) {
                     const localFilePath = await saveDocument(msg, 'trade_in_photo');
@@ -293,7 +278,7 @@ client.on('message', async (msg) => {
                     await client.sendMessage(chatId, `Por favor, envie as fotos do veículo. Elas são necessárias para a avaliação. ${VOLTAR_KEYWORD}`);
                 }
                 break;
-          
+            
             case 'troca_pede_fotos_confirmacao':
                 const fotosConfirmIntent = detectConfirmationIntent(originalText);
                 if (fotosConfirmIntent === 'confirmar') {
@@ -344,7 +329,7 @@ client.on('message', async (msg) => {
                     await client.sendMessage(chatId, 'Não compreendi. Por favor, escolha entre "à vista" ou "financiamento".');
                 }
                 break;
-          
+            
             case 'troca_pede_nome_final':
                 await updateClientState(chatId, { name: originalText, bot_data: { ...clientData.bot_data, state: 'finalizado_troca' } });
                 await client.sendMessage(chatId, `Obrigado, ${originalText}. Todas as informações foram enviadas para nossa equipe de avaliadores. Eles entrarão em contato em breve para dar prosseguimento à negociação.🚀`);
@@ -488,9 +473,7 @@ client.on('message', async (msg) => {
         });
     }
 });
-// ===============================================================================
-// ======================= FIM DA LÓGICA PRINCIPAL DO CHATBOT ======================
-// ===============================================================================
+
 // ===============================================================================
 // ======== FUNÇÕES DE DADOS (INTEGRAÇÃO DIRETA COM SUPABASE) ========
 // ===============================================================================
@@ -542,9 +525,6 @@ async function resetClientState(chatId, client) {
         }
     });
 }
-// ===============================================================================
-// =================== FIM DAS FUNÇÕES DE DADOS (INTEGRAÇÃO SUPABASE) ===================
-// ===============================================================================
 // ===============================================================================
 // ========================= FUNÇÕES AUXILIARES DO CHATBOT =========================
 // ===============================================================================
